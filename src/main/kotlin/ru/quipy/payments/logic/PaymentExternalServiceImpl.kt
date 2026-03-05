@@ -37,17 +37,18 @@ class PaymentExternalSystemAdapterImpl(
 
         val mapper = ObjectMapper().registerKotlinModule()
 
-        const val REQUEST_TIMEOUT_MS = 50_000L
+        const val REQUEST_TIMEOUT_MS = 1_000L
         const val MAX_RETRIES = 4
-        const val MIN_TIME_FOR_RETRY = 1000L
+        const val MIN_TIME_FOR_RETRY = 50L
 
         private val httpClient: HttpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
-            .executor(Executors.newFixedThreadPool(100))
+            .executor(Executors.newFixedThreadPool(300))
+            .version(HttpClient.Version.HTTP_2)
             .build()
         
         private val paymentScope = CoroutineScope(
-            Executors.newFixedThreadPool(100).asCoroutineDispatcher() + SupervisorJob()
+            Executors.newFixedThreadPool(500).asCoroutineDispatcher() + SupervisorJob()
         )
     }
 
@@ -222,7 +223,7 @@ class PaymentExternalSystemAdapterImpl(
                     retriesCounter.increment()
                     logger.info("[$accountName] Retrying payment (attempt ${retryCount + 2}) for txId: $transactionId, payment: $paymentId")
 
-                    val backoffMs = (100L * (1 shl retryCount)).coerceAtMost(2000L)
+                    val backoffMs = (10L * (1 shl retryCount)).coerceAtMost(100L)
                     delay(backoffMs + (Math.random() * 100).toLong())
                     executeWithRetry(paymentId, transactionId, amount, deadline, paymentStartedAt, retryCount + 1)
                     return
