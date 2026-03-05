@@ -8,6 +8,7 @@ import io.micrometer.core.instrument.Timer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.selects.select
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.TokenBucketRateLimiter
 import ru.quipy.core.EventSourcingService
@@ -16,7 +17,6 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
-import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.Executors
@@ -37,9 +37,11 @@ class PaymentExternalSystemAdapterImpl(
 
         val mapper = ObjectMapper().registerKotlinModule()
 
-        const val REQUEST_TIMEOUT_MS = 1_000L
-        const val MAX_RETRIES = 4
+        const val REQUEST_TIMEOUT_MS = 1_600L
+        const val MAX_RETRIES = 2
         const val MIN_TIME_FOR_RETRY = 50L
+
+        const val HEDGE_DELAY_MS = 100L
 
         private val httpClient: HttpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
@@ -142,102 +144,104 @@ class PaymentExternalSystemAdapterImpl(
 
             logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
 
-            executeWithRetry(paymentId, transactionId, amount, deadline, paymentStartedAt, 0)
+            executeWithHedge(paymentId, transactionId, amount, deadline, paymentStartedAt)
         } finally {
             ongoingWindowSemaphore.release()
         }
     }
 
-    private suspend fun executeWithRetry(
-        paymentId: UUID, 
-        transactionId: UUID, 
-        amount: Int, 
+    private suspend fun executeWithHedge(
+        paymentId: UUID,
+        transactionId: UUID,
+        amount: Int,
         deadline: Long,
         paymentStartedAt: Long,
-        retryCount: Int
     ) {
-        val currentTime = now()
-        val timeRemaining = deadline - currentTime
-        
-        if (timeRemaining < MIN_TIME_FOR_RETRY) {
-            logger.warn("[$accountName] Not enough time for retry, remaining: ${timeRemaining}ms, payment: $paymentId")
-            paymentESService.update(paymentId) {
-                it.logProcessing(false, now(), transactionId, reason = "Not enough time for retry")
-            }
-            return
-        }
-        
-        val rateLimitAcquired = rateLimiter.tickWithTimeout(timeRemaining - MIN_TIME_FOR_RETRY, TimeUnit.MILLISECONDS)
-        if (!rateLimitAcquired) {
-            logger.warn("[$accountName] Payment $paymentId retry rejected: rate limit exceeded (attempt ${retryCount + 1})")
-            paymentESService.update(paymentId) {
-                it.logProcessing(false, now(), transactionId, reason = "Rate limit exceeded during retry attempt ${retryCount + 1}")
-            }
-            return
-        }
+        coroutineScope {
+            val primary = async { doSingleRequest(paymentId, transactionId, amount, deadline) }
 
-        val requestStartTime = now()
+            val hedged = async {
+                delay(HEDGE_DELAY_MS)
+                if (primary.isCompleted) return@async null
+                logger.info("[$accountName] Hedging payment $paymentId with second request")
+                doSingleRequest(paymentId, transactionId, amount, deadline)
+            }
+
+            val first = select {
+                primary.onAwait { it }
+                hedged.onAwait { it }
+            }
+            val result = first ?: if (primary.isCompleted) hedged.await() else primary.await()
+            primary.cancel()
+            hedged.cancel()
+
+            handleResult(paymentId, transactionId, amount, deadline, paymentStartedAt, result, 0)
+        }
+    }
+
+    private suspend fun doSingleRequest(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long): ExternalSysResponse? {
+        val timeoutMs = minOf(REQUEST_TIMEOUT_MS, (deadline - now()).coerceAtLeast(1L))
         val url = "http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount"
-        
         val request = HttpRequest.newBuilder()
             .uri(URI.create(url))
-            .timeout(Duration.ofMillis(REQUEST_TIMEOUT_MS))
+            .timeout(Duration.ofMillis(timeoutMs))
             .POST(HttpRequest.BodyPublishers.noBody())
             .build()
-
-        try {
+        val requestStartTime = now()
+        return try {
             val response = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString()).await()
-            val requestDuration = now() - requestStartTime
-            requestLatencyTimer.record(requestDuration, TimeUnit.MILLISECONDS)
-            
-            val body = try {
+            requestLatencyTimer.record(now() - requestStartTime, TimeUnit.MILLISECONDS)
+            try {
                 mapper.readValue(response.body(), ExternalSysResponse::class.java)
             } catch (e: Exception) {
-                logger.error("[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: ${response.statusCode()}, reason: ${response.body()}")
+                logger.error("[$accountName] [ERROR] Failed to parse response for txId: $transactionId, payment: $paymentId: ${e.message}")
                 ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, e.message)
             }
-
-            logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
-            
-            // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
-            // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
-            paymentESService.update(paymentId) {
-                it.logProcessing(body.result, now(), transactionId, reason = body.message)
-            }
+        } catch (e: CancellationException) {
+            null
         } catch (e: Exception) {
-            val requestDuration = now() - requestStartTime
-            requestLatencyTimer.record(requestDuration, TimeUnit.MILLISECONDS)
-            
-            val isRetryableError = e is HttpTimeoutException ||
-                e is java.net.ConnectException ||
-                e is java.net.SocketException ||
-                e is java.io.IOException ||
-                e.cause is java.net.SocketException ||
-                e.cause is java.net.ConnectException
-            
-            if (isRetryableError) {
-                timeoutCounter.increment()
-                logger.warn("[$accountName] Retryable error (attempt ${retryCount + 1}) for txId: $transactionId, payment: $paymentId: ${e.javaClass.simpleName}: ${e.message}")
-                
-                if (retryCount < MAX_RETRIES && now() + MIN_TIME_FOR_RETRY < deadline) {
-                    retriesCounter.increment()
-                    logger.info("[$accountName] Retrying payment (attempt ${retryCount + 2}) for txId: $transactionId, payment: $paymentId")
+            val isExpectedCancellation = e.message?.contains("cancel", ignoreCase = true) == true ||
+                e.message?.contains("RST_STREAM", ignoreCase = true) == true
+            if (!isExpectedCancellation) {
+                logger.warn("[$accountName] Request error for txId: $transactionId, payment: $paymentId: ${e.javaClass.simpleName}: ${e.message}")
+            }
+            null
+        }
+    }
 
-                    val backoffMs = (10L * (1 shl retryCount)).coerceAtMost(100L)
-                    delay(backoffMs + (Math.random() * 100).toLong())
-                    executeWithRetry(paymentId, transactionId, amount, deadline, paymentStartedAt, retryCount + 1)
-                    return
-                }
+    private suspend fun handleResult(
+        paymentId: UUID,
+        transactionId: UUID,
+        amount: Int,
+        deadline: Long,
+        paymentStartedAt: Long,
+        result: ExternalSysResponse?,
+        retryCount: Int,
+    ) {
+        if (result != null) {
+            logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${result.result}, message: ${result.message}")
+            paymentESService.update(paymentId) {
+                it.logProcessing(result.result, now(), transactionId, reason = result.message)
+            }
+            return
+        }
 
-                logger.warn("[$accountName] Not enough time for retry, remaining: ${deadline - now()}ms, (attempt ${retryCount + 1}) for txId: $transactionId, payment: $paymentId: ${e.javaClass.simpleName}:")
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), transactionId, reason = "Connection error after ${retryCount + 1} attempts: ${e.message}")
-                }
-            } else {
-                logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), transactionId, reason = e.message)
-                }
+        timeoutCounter.increment()
+        val timeRemaining = deadline - now()
+        if (retryCount < MAX_RETRIES && timeRemaining > MIN_TIME_FOR_RETRY) {
+            retriesCounter.increment()
+            logger.info("[$accountName] Retrying (attempt ${retryCount + 2}) for payment: $paymentId")
+            val rateLimitAcquired = rateLimiter.tickWithTimeout(timeRemaining - MIN_TIME_FOR_RETRY, TimeUnit.MILLISECONDS)
+            if (!rateLimitAcquired) {
+                logger.warn("[$accountName] Payment $paymentId retry rejected: rate limit exceeded")
+                paymentESService.update(paymentId) { it.logProcessing(false, now(), transactionId, reason = "Rate limit exceeded on retry") }
+                return
+            }
+            executeWithHedge(paymentId, transactionId, amount, deadline, paymentStartedAt)
+        } else {
+            logger.warn("[$accountName] Giving up on payment $paymentId after ${retryCount + 1} attempts, remaining: ${deadline - now()}ms")
+            paymentESService.update(paymentId) {
+                it.logProcessing(false, now(), transactionId, reason = "Failed after ${retryCount + 1} attempts")
             }
         }
     }
