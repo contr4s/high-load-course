@@ -17,10 +17,9 @@ Content-Type: application/json
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "ratePerSecond": 11,
-  "testCount": 2200,
-  "processingTimeMillis": 13000,
-  "profile": "s_0.7_60"
+  "ratePerSecond": 100,
+  "testCount": 20000,
+  "processingTimeMillis": 1500
 }
 
 ### Run test locally 3
