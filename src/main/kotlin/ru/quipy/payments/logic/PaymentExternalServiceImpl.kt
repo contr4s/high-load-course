@@ -184,6 +184,7 @@ class PaymentExternalSystemAdapterImpl(
         val url = "http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount"
         val request = HttpRequest.newBuilder()
             .uri(URI.create(url))
+            .setHeader("x-idempotency-key", paymentId.toString())
             .timeout(Duration.ofMillis(timeoutMs))
             .POST(HttpRequest.BodyPublishers.noBody())
             .build()
