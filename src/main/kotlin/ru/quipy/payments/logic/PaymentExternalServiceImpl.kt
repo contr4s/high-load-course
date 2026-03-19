@@ -104,10 +104,6 @@ class PaymentExternalSystemAdapterImpl(
             expiredPaymentsCounter.increment()
             
             paymentESService.update(paymentId) {
-                it.logSubmission(success = false, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-            }
-            
-            paymentESService.update(paymentId) {
                 it.logProcessing(false, now(), transactionId, reason = "Payment expired before submission (deadline exceeded)")
             }
             return
@@ -124,22 +120,12 @@ class PaymentExternalSystemAdapterImpl(
             expiredPaymentsCounter.increment()
             
             paymentESService.update(paymentId) {
-                it.logSubmission(success = false, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-            }
-            
-            paymentESService.update(paymentId) {
                 it.logProcessing(false, now(), transactionId, reason = "Ongoing window is full after timeout")
             }
             return
         }
 
         try {
-            // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
-            // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-            paymentESService.update(paymentId) {
-                it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-            }
-
             logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
 
             executeWithRetry(paymentId, transactionId, amount, deadline, paymentStartedAt, 0)
@@ -161,18 +147,12 @@ class PaymentExternalSystemAdapterImpl(
         
         if (timeRemaining < MIN_TIME_FOR_RETRY) {
             logger.warn("[$accountName] Not enough time for retry, remaining: ${timeRemaining}ms, payment: $paymentId")
-            paymentESService.update(paymentId) {
-                it.logProcessing(false, now(), transactionId, reason = "Not enough time for retry")
-            }
             return
         }
         
         val rateLimitAcquired = rateLimiter.tickWithTimeout(timeRemaining - MIN_TIME_FOR_RETRY, TimeUnit.MILLISECONDS)
         if (!rateLimitAcquired) {
             logger.warn("[$accountName] Payment $paymentId retry rejected: rate limit exceeded (attempt ${retryCount + 1})")
-            paymentESService.update(paymentId) {
-                it.logProcessing(false, now(), transactionId, reason = "Rate limit exceeded during retry attempt ${retryCount + 1}")
-            }
             return
         }
 
@@ -230,9 +210,6 @@ class PaymentExternalSystemAdapterImpl(
                 }
 
                 logger.warn("[$accountName] Not enough time for retry, remaining: ${deadline - now()}ms, (attempt ${retryCount + 1}) for txId: $transactionId, payment: $paymentId: ${e.javaClass.simpleName}:")
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), transactionId, reason = "Connection error after ${retryCount + 1} attempts: ${e.message}")
-                }
             } else {
                 logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
                 paymentESService.update(paymentId) {
