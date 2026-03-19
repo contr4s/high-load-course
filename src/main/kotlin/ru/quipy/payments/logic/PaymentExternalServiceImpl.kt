@@ -37,17 +37,18 @@ class PaymentExternalSystemAdapterImpl(
 
         val mapper = ObjectMapper().registerKotlinModule()
 
-        const val REQUEST_TIMEOUT_MS = 50_000L
+        const val REQUEST_TIMEOUT_MS = 1_000L
         const val MAX_RETRIES = 4
-        const val MIN_TIME_FOR_RETRY = 1000L
+        const val MIN_TIME_FOR_RETRY = 50L
 
         private val httpClient: HttpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
-            .executor(Executors.newFixedThreadPool(100))
+            .executor(Executors.newFixedThreadPool(300))
+            .version(HttpClient.Version.HTTP_2)
             .build()
         
         private val paymentScope = CoroutineScope(
-            Executors.newFixedThreadPool(100).asCoroutineDispatcher() + SupervisorJob()
+            Executors.newFixedThreadPool(500).asCoroutineDispatcher() + SupervisorJob()
         )
     }
 
@@ -103,10 +104,6 @@ class PaymentExternalSystemAdapterImpl(
             expiredPaymentsCounter.increment()
             
             paymentESService.update(paymentId) {
-                it.logSubmission(success = false, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-            }
-            
-            paymentESService.update(paymentId) {
                 it.logProcessing(false, now(), transactionId, reason = "Payment expired before submission (deadline exceeded)")
             }
             return
@@ -123,22 +120,12 @@ class PaymentExternalSystemAdapterImpl(
             expiredPaymentsCounter.increment()
             
             paymentESService.update(paymentId) {
-                it.logSubmission(success = false, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-            }
-            
-            paymentESService.update(paymentId) {
                 it.logProcessing(false, now(), transactionId, reason = "Ongoing window is full after timeout")
             }
             return
         }
 
         try {
-            // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
-            // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-            paymentESService.update(paymentId) {
-                it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-            }
-
             logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
 
             executeWithRetry(paymentId, transactionId, amount, deadline, paymentStartedAt, 0)
@@ -160,18 +147,12 @@ class PaymentExternalSystemAdapterImpl(
         
         if (timeRemaining < MIN_TIME_FOR_RETRY) {
             logger.warn("[$accountName] Not enough time for retry, remaining: ${timeRemaining}ms, payment: $paymentId")
-            paymentESService.update(paymentId) {
-                it.logProcessing(false, now(), transactionId, reason = "Not enough time for retry")
-            }
             return
         }
         
         val rateLimitAcquired = rateLimiter.tickWithTimeout(timeRemaining - MIN_TIME_FOR_RETRY, TimeUnit.MILLISECONDS)
         if (!rateLimitAcquired) {
             logger.warn("[$accountName] Payment $paymentId retry rejected: rate limit exceeded (attempt ${retryCount + 1})")
-            paymentESService.update(paymentId) {
-                it.logProcessing(false, now(), transactionId, reason = "Rate limit exceeded during retry attempt ${retryCount + 1}")
-            }
             return
         }
 
@@ -222,16 +203,13 @@ class PaymentExternalSystemAdapterImpl(
                     retriesCounter.increment()
                     logger.info("[$accountName] Retrying payment (attempt ${retryCount + 2}) for txId: $transactionId, payment: $paymentId")
 
-                    val backoffMs = (100L * (1 shl retryCount)).coerceAtMost(2000L)
+                    val backoffMs = (10L * (1 shl retryCount)).coerceAtMost(100L)
                     delay(backoffMs + (Math.random() * 100).toLong())
                     executeWithRetry(paymentId, transactionId, amount, deadline, paymentStartedAt, retryCount + 1)
                     return
                 }
 
                 logger.warn("[$accountName] Not enough time for retry, remaining: ${deadline - now()}ms, (attempt ${retryCount + 1}) for txId: $transactionId, payment: $paymentId: ${e.javaClass.simpleName}:")
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), transactionId, reason = "Connection error after ${retryCount + 1} attempts: ${e.message}")
-                }
             } else {
                 logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
                 paymentESService.update(paymentId) {
